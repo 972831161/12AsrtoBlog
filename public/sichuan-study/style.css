@@ -1659,3 +1659,13 @@ body {
     padding: 3px 5px;
   }
 }
+
+/* 行测选词填空下划线高亮样式 */
+.q-blank {
+  display: inline-block;
+  min-width: 3.6em;
+  border-bottom: 2px solid var(--primary, #2563eb);
+  margin: 0 4px;
+  vertical-align: -2px;
+  height: 1em;
+}

@@ -3005,7 +3005,7 @@ function renderDuoQuestionCard(item) {
         </div>
       </div>
 
-      <div class="duo-q-title">${escapeHtml(item.question)}</div>
+      <div class="duo-q-title">${formatQuestionTextHtml(item.question)}</div>
 
       ${item.image ? `
         <div class="mistake-q-image-wrap" style="margin-bottom:16px;">
@@ -3400,7 +3400,7 @@ function renderMistakes() {
         <div class="streak-tip-text" id="streak-tip-${m.id}">${levelTip}</div>
       </div>
 
-      <div class="mistake-q-title">${escapeHtml(m.question)}</div>
+      <div class="mistake-q-title">${formatQuestionTextHtml(m.question)}</div>
 
       ${m.image ? `
         <div class="mistake-q-image-wrap">
@@ -3739,12 +3739,120 @@ function handleParsedTypeChange(type) {
   }
 }
 
+/* ==========================================================================
+   行测选词填空下划线预处理、后置校验与高亮渲染工具
+   ========================================================================== */
+
+function formatQuestionTextHtml(text) {
+  const escaped = escapeHtml(text || '');
+  return escaped.replace(/_{3,}|＿{3,}/g, '<span class="q-blank" aria-label="填空"></span>');
+}
+
+function insertUnderlineAtCursor() {
+  const input = document.getElementById('parsed-q-input');
+  if (!input) return;
+  const start = input.selectionStart ?? input.value.length;
+  const end = input.selectionEnd ?? input.value.length;
+  const blank = '______';
+  input.value = input.value.slice(0, start) + blank + input.value.slice(end);
+  input.focus();
+  input.setSelectionRange(start + blank.length, start + blank.length);
+}
+
+/**
+ * 预处理原始粘贴文本：仅对选项/解析之前的题干区域，
+ * 将连续空格、全角空格、空括号、短下划线统一规范为 `______`，避免被 AI 清理吞掉。
+ */
+function preprocessFillBlankRawText(rawText) {
+  if (!rawText) return '';
+  const splitMatch = rawText.match(/(?:^|\n)\s*[AＡ][\.、\s]|(?:正确答案|参考答案|答案|【答案】|【解析】|答案解析|深度解析)/);
+  const stemEndIdx = splitMatch ? splitMatch.index : rawText.length;
+  let stem = rawText.slice(0, stemEndIdx);
+  const rest = rawText.slice(stemEndIdx);
+
+  // 仅当疑似填空题或题干中存在明显空位占位符时规范化
+  stem = stem
+    .replace(/[_＿]{2,}/g, '______')
+    .replace(/[（(][\s\u3000]*[）)]/g, '______')
+    .replace(/[\u3000]{2,}/g, '______')
+    .replace(/(?<=[\u4e00-\u9fa5，。、；：“”‘’！？])[ \t]{2,}(?=[\u4e00-\u9fa5，。、；：“”‘’！？])/g, '______')
+    .replace(/(?<=[\u4e00-\u9fa5])[ \t]{3,}/g, '______');
+
+  return stem + rest;
+}
+
+/**
+ * 从选项中推断选词填空的应有空数 N（例如 `A. 举步维艰 历久弥新` -> 2）
+ */
+function inferExpectedBlankCount(question, options) {
+  const q = question || '';
+  const isFillPrompt = /依次填入|划横线|画横线|横线处|填入画横线|填入划横线|填入横线|空格处/.test(q);
+  if (!Array.isArray(options) || options.length < 2) {
+    return isFillPrompt ? 1 : 0;
+  }
+
+  const wordCounts = options.map(opt => {
+    const body = String(opt).replace(/^[A-Da-d][\.、\s:：]+/, '').trim();
+    if (!body) return 0;
+    const parts = body.split(/[\s\u3000、/／,，;；]+/).filter(Boolean);
+    // 典型行测选词填空：每个空是 1~8 字的词语/成语
+    if (parts.length >= 1 && parts.length <= 4 && parts.every(p => p.length <= 8)) {
+      return parts.length;
+    }
+    return 0;
+  }).filter(n => n > 0);
+
+  if (wordCounts.length >= 3) {
+    const first = wordCounts[0];
+    if (wordCounts.every(n => n === first)) {
+      if (first >= 2 || isFillPrompt) return first;
+    }
+  }
+  return isFillPrompt ? 1 : 0;
+}
+
+/**
+ * 后置校验与自动兜底：
+ * 1. 统一题干中下划线格式为 `______`
+ * 2. 若题干缺少下划线但直接包含了正确选项中的词，自动替换为 `______`
+ */
+function ensureFillBlankUnderlines(parsed, normalizedRawText) {
+  if (!parsed || !parsed.question) return { expected: 0, actual: 0 };
+
+  parsed.question = parsed.question
+    .replace(/[_＿]{2,}/g, '______')
+    .replace(/[（(][\s\u3000]*[）)]/g, '______');
+
+  const expected = inferExpectedBlankCount(parsed.question, parsed.options);
+  let actual = (parsed.question.match(/______/g) || []).length;
+
+  // 若题干里缺少下划线，但直接带入了正确选项里的词语，自动按序替换为下划线
+  if (expected > 0 && actual < expected && Array.isArray(parsed.options) && parsed.correct_answer) {
+    const ansLetter = String(parsed.correct_answer).trim().toUpperCase().charAt(0);
+    const ansOpt = parsed.options.find(o => String(o).trim().toUpperCase().startsWith(ansLetter));
+    if (ansOpt) {
+      const body = String(ansOpt).replace(/^[A-Da-d][\.、\s:：]+/, '').trim();
+      const words = body.split(/[\s\u3000、/／,，;；]+/).filter(w => w.length >= 2);
+      if (words.length > 0 && words.every(w => parsed.question.includes(w))) {
+        words.forEach(w => {
+          parsed.question = parsed.question.replace(w, '______');
+        });
+        actual = (parsed.question.match(/______/g) || []).length;
+      }
+    }
+  }
+
+  return { expected, actual };
+}
+
 async function executeAiParseMistake() {
   const rawText = document.getElementById('raw-mistake-input').value.trim();
   if (!rawText) {
     alert('请先粘贴错题文本！');
     return;
   }
+
+  const normalizedRawText = preprocessFillBlankRawText(rawText);
 
   const btn = document.getElementById('btn-parse-mistake');
   btn.textContent = '🚀 AI 正在提取结构化考点中...';
@@ -3757,7 +3865,7 @@ async function executeAiParseMistake() {
   if (settings.engine_type === 'openai' && settings.api_key) {
     try {
       btn.textContent = '🚀 云端大模型正在深度解析中...';
-      parsed = await callCloudLlmParseMistake(rawText, settings);
+      parsed = await callCloudLlmParseMistake(normalizedRawText, settings);
     } catch (e) {
       console.warn("云端 LLM 调用失败，回退规则引擎:", e);
     }
@@ -3772,7 +3880,7 @@ async function executeAiParseMistake() {
       const res = await fetch('/api/ai/parse-mistake', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ raw_text: rawText, engine_config: settings })
+        body: JSON.stringify({ raw_text: normalizedRawText, engine_config: settings })
       });
       if (res.ok) {
         const data = await res.json();
@@ -3783,7 +3891,7 @@ async function executeAiParseMistake() {
     // 如果处于在线纯静态页（无后端），尝试前端直连 Ollama (比如 Cloudflare Tunnel 穿透的 HTTPS URL)
     if (!parsed && settings.ollama_url) {
       try {
-        parsed = await callDirectOllamaParseMistake(rawText, settings);
+        parsed = await callDirectOllamaParseMistake(normalizedRawText, settings);
       } catch (e) {
         console.warn("前端直接调用 Ollama 地址失败:", e);
       }
@@ -3792,7 +3900,7 @@ async function executeAiParseMistake() {
 
   // 3. 兜底内置极速规则引擎
   if (!parsed) {
-    parsed = localRuleBasedParseMistake(rawText);
+    parsed = localRuleBasedParseMistake(normalizedRawText);
   }
 
   // 4. 执行高精度板块双重校正引擎与题型自动识别
@@ -3818,6 +3926,18 @@ async function executeAiParseMistake() {
       // 若模型未提取、或模型提取字数明显小于原文解析（被模型擅自删减总结），直接强制使用原文解析全文
       if (!parsed.correct_analysis || parsed.correct_analysis.length < rawExpClean.length * 0.9) {
         parsed.correct_analysis = rawExpClean;
+      }
+    }
+    // 6. 行测选词填空下划线后置校验与兜底还原
+    const blankCheck = ensureFillBlankUnderlines(parsed, normalizedRawText);
+    const blankHintEl = document.getElementById('parsed-blank-hint');
+    if (blankHintEl) {
+      if (blankCheck.expected > 0 && blankCheck.actual < blankCheck.expected) {
+        blankHintEl.textContent = `⚠️ 疑似选词填空（应有 ${blankCheck.expected} 空，当前 ${blankCheck.actual} 空），可用右侧按钮补全`;
+      } else if (blankCheck.expected > 0 && blankCheck.actual >= blankCheck.expected) {
+        blankHintEl.textContent = `✅ 已识别 ${blankCheck.actual} 处填空下划线`;
+      } else {
+        blankHintEl.textContent = '';
       }
     }
   }
@@ -3911,6 +4031,12 @@ async function callCloudLlmParseMistake(rawText, settings) {
 4. 公文写作与改错：【仅且仅当考查公文格式要素规则本身】（如发文字号六角括号、主送机关规范、15种法定文种适用范围、请示与报告区别、成文日期数字、GB/T 9704-2012公文条例）。⚠️ 凡题干仅以某部门《通知/意见/通报》作为背景考查实质内容的，严禁归入公文！
 5. 行测专项：【仅限纯行测题型】：选词填空/中心主旨、数量关系、资料分析、判断推理(图推/类比/定义)。⚠️ 常识选择题绝非行测！
 
+【针对行测选词填空 / 逻辑填空题干下划线的强制规则】:
+1. 先观察 A/B/C/D 选项，判断是否为词语/成语填空题以及每个选项包含几个词（即应有的空数 N，例如每项2个词则 N=2）。
+2. 若原始题干中已有下划线（______），必须【100% 原样保留】，严禁删除。
+3. 若原始题干因复制粘贴丢失了下划线（文字连在一起或缺少空位，空数少于 N），你必须结合上下文语境、句意断层与选项词语的词性/搭配，在每个缺失填空的位置精准补回 \`______\`，确保题干中恰好有 N 个 \`______\`！
+4. 若题干中已直接填入了正确选项的词，也必须将其替换还原为 \`______\`。
+
 【针对 correct_analysis 深度解析字段的绝对原则】:
 ⚠️ 若原始文本中包含解析（如“解析/深度解析/答案解析”），你必须【100% 逐字原样提取】，严禁任何删减、浓缩、精简或总结！只有在原文无解析时才允许自行补充。
 
@@ -3919,7 +4045,7 @@ async function callCloudLlmParseMistake(rawText, settings) {
   "category": "所属板块名称(严格为上述5个之一)",
   "question_type": "single 或 multiple 或 judge",
   "title": "简短考点标题(15字内)",
-  "question": "题干纯文本(剥离选项和答案)",
+  "question": "题干纯文本(剥离选项和答案；若是选词填空题必须完整保留或按选项空数精准补全 ______ 下划线)",
   "options": ["A. 选项A内容", "B. 选项B内容", "C. 选项C内容", "D. 选项D内容"],
   "correct_answer": "正确选项(如 A 或 ABC)",
   "user_answer": "当时错选项(如 B，若无留空)",
@@ -3968,6 +4094,12 @@ async function callDirectOllamaParseMistake(rawText, settings) {
 4. 公文写作与改错：【仅且仅当考查公文格式要素规则本身】（如发文字号六角括号、主送机关规范、15种法定文种适用范围、请示与报告区别、成文日期数字、GB/T 9704-2012公文条例）。⚠️ 凡题干仅以某部门《通知/意见/通报》作为背景考查实质内容的，严禁归入公文！
 5. 行测专项：【仅限纯行测题型】：选词填空/中心主旨、数量关系、资料分析、判断推理(图推/类比/定义)。⚠️ 常识选择题绝非行测！
 
+【针对行测选词填空 / 逻辑填空题干下划线的强制规则】:
+1. 先观察 A/B/C/D 选项，判断是否为词语/成语填空题以及每个选项包含几个词（即应有的空数 N，例如每项2个词则 N=2）。
+2. 若原始题干中已有下划线（______），必须【100% 原样保留】，严禁删除。
+3. 若原始题干因复制粘贴丢失了下划线（文字连在一起或缺少空位，空数少于 N），你必须结合上下文语境、句意断层与选项词语的词性/搭配，在每个缺失填空的位置精准补回 \`______\`，确保题干中恰好有 N 个 \`______\`！
+4. 若题干中已直接填入了正确选项的词，也必须将其替换还原为 \`______\`。
+
 【针对 correct_analysis 深度解析字段的绝对原则】:
 ⚠️ 若题目文本中包含解析（如“【解析】/解析/深度解析/答案解析”），你必须【100% 逐字原样提取】，严禁任何删减、精简、浓缩或二次总结！只有在原文完全无解析时才允许自行补充。
 
@@ -3976,7 +4108,7 @@ async function callDirectOllamaParseMistake(rawText, settings) {
   "category": "所属板块名称(严格为上述5个之一)",
   "question_type": "single 或 multiple 或 judge",
   "title": "考点简短标题",
-  "question": "题干纯文本(剥离选项与答案)",
+  "question": "题干纯文本(剥离选项与答案；若是选词填空题必须完整保留或按选项空数精准补全 ______ 下划线)",
   "options": ["A. 选项A内容", "B. 选项B内容", "C. 选项C内容", "D. 选项D内容"],
   "correct_answer": "正确选项(如 A 或 ABC)",
   "user_answer": "当时错选(如 B，若无留空)",

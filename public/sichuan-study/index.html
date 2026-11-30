@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>2027四川紧缺选调生 · 智能备考全栈系统</title>
-  <link rel="stylesheet" href="style.css?v=20261117_multiproject">
+  <link rel="stylesheet" href="style.css?v=20261201_fillblank">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Noto+Sans+SC:wght@300;400;500;700;900&display=swap" rel="stylesheet">
@@ -716,8 +716,11 @@
             </div>
 
             <div class="form-group">
-              <label>题干文本</label>
-              <textarea id="parsed-q-input" rows="2" class="form-control"></textarea>
+              <label style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+                <span>题干文本 <small id="parsed-blank-hint" style="color:var(--accent-amber, #d97706); font-weight:500; margin-left:6px;"></small></span>
+                <button type="button" class="btn btn-outline btn-xs" style="padding:2px 8px; font-size:0.75rem;" onclick="insertUnderlineAtCursor()">➕ 插入下划线 (______)</button>
+              </label>
+              <textarea id="parsed-q-input" rows="3" class="form-control"></textarea>
             </div>
 
             <!-- 题目配图 (图形推理 / 图表题) -->
@@ -1168,6 +1171,6 @@
 
   <script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.3/build/qrcode.min.js"></script>
   <script src="historical_data.js"></script>
-  <script src="app.js?v=20261117_multiproject"></script>
+  <script src="app.js?v=20261201_fillblank"></script>
 </body>
 </html>
