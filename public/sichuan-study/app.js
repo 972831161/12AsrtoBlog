@@ -3770,15 +3770,42 @@ function preprocessFillBlankRawText(rawText) {
   let stem = rawText.slice(0, stemEndIdx);
   const rest = rawText.slice(stemEndIdx);
 
-  // 仅当疑似填空题或题干中存在明显空位占位符时规范化
+  // 使用全浏览器兼容的正则（避免旧版 WebView 不支持反向断言），统一把题干空位规范为 `______`
   stem = stem
     .replace(/[_＿]{2,}/g, '______')
     .replace(/[（(][\s\u3000]*[）)]/g, '______')
     .replace(/[\u3000]{2,}/g, '______')
-    .replace(/(?<=[\u4e00-\u9fa5，。、；：“”‘’！？])[ \t]{2,}(?=[\u4e00-\u9fa5，。、；：“”‘’！？])/g, '______')
-    .replace(/(?<=[\u4e00-\u9fa5])[ \t]{3,}/g, '______');
+    .replace(/([\u4e00-\u9fa5，。、；：“”‘’！？])[ \t]{2,}(?=[\u4e00-\u9fa5，。、；：“”‘’！？])/g, '$1______')
+    .replace(/([\u4e00-\u9fa5])[ \t]{3,}/g, '$1______');
 
   return stem + rest;
+}
+
+/**
+ * 健壮提取 LLM 返回的 JSON（自动剔除 <think>...</think> 思考链与 Markdown 包裹）
+ */
+function extractJsonFromLlmText(rawContent) {
+  let cleaned = String(rawContent || '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/```json/gi, '')
+    .replace(/```/g, '')
+    .trim();
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+  }
+  return JSON.parse(cleaned);
+}
+
+async function fetchWithTimeout(url, options, timeoutMs = 25000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -3852,116 +3879,126 @@ async function executeAiParseMistake() {
     return;
   }
 
-  const normalizedRawText = preprocessFillBlankRawText(rawText);
-
   const btn = document.getElementById('btn-parse-mistake');
   btn.textContent = '🚀 AI 正在提取结构化考点中...';
   btn.disabled = true;
 
-  const settings = getAiSettings();
   let parsed = null;
+  let fallbackReason = '';
 
-  // 1. 如果配置了云端 API Key 且选择了 openai 模式，前端优先直接请求云端 LLM
-  if (settings.engine_type === 'openai' && settings.api_key) {
-    try {
-      btn.textContent = '🚀 云端大模型正在深度解析中...';
-      parsed = await callCloudLlmParseMistake(normalizedRawText, settings);
-    } catch (e) {
-      console.warn("云端 LLM 调用失败，回退规则引擎:", e);
-    }
-  }
+  try {
+    const normalizedRawText = preprocessFillBlankRawText(rawText);
+    const settings = getAiSettings();
 
-  // 2. 如果是 ollama 模式（本地后端或公网穿透 HTTPS）
-  if (!parsed && settings.engine_type === 'ollama') {
-    btn.textContent = '🚀 本地千问 2.5-3B 正在深度推理中 (约 3~6秒)...';
-    
-    // 优先尝试本地后端中转
-    try {
-      const res = await fetch('/api/ai/parse-mistake', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ raw_text: normalizedRawText, engine_config: settings })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.parsed) parsed = data.parsed;
-      }
-    } catch (e) {}
-
-    // 如果处于在线纯静态页（无后端），尝试前端直连 Ollama (比如 Cloudflare Tunnel 穿透的 HTTPS URL)
-    if (!parsed && settings.ollama_url) {
+    // 1. 如果配置了云端 API Key 且选择了 openai 模式，前端优先直接请求云端 LLM
+    if (settings.engine_type === 'openai' && settings.api_key) {
       try {
-        parsed = await callDirectOllamaParseMistake(normalizedRawText, settings);
+        btn.textContent = '🚀 云端大模型正在深度解析中 (最多25秒)...';
+        parsed = await callCloudLlmParseMistake(normalizedRawText, settings);
       } catch (e) {
-        console.warn("前端直接调用 Ollama 地址失败:", e);
+        fallbackReason = e && e.name === 'AbortError' ? '云端请求超时(25s)' : (e.message || '云端解析异常');
+        console.warn("云端 LLM 调用失败，回退规则引擎:", e);
       }
     }
-  }
 
-  // 3. 兜底内置极速规则引擎
-  if (!parsed) {
-    parsed = localRuleBasedParseMistake(normalizedRawText);
-  }
+    // 2. 如果是 ollama 模式（本地后端或公网穿透 HTTPS）
+    if (!parsed && settings.engine_type === 'ollama') {
+      btn.textContent = '🚀 本地大模型正在深度推理中...';
+      
+      // 优先尝试本地后端中转 (3秒超时，防止静态站点挂起)
+      try {
+        const res = await fetchWithTimeout('/api/ai/parse-mistake', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ raw_text: normalizedRawText, engine_config: settings })
+        }, 3000);
+        if (res.ok) {
+          const data = await res.json();
+          if (data.parsed) parsed = data.parsed;
+        }
+      } catch (e) {}
 
-  // 4. 执行高精度板块双重校正引擎与题型自动识别
-  if (parsed) {
-    parsed.category = refineParsedCategory(parsed.category, rawText);
-    const detectedType = detectMistakeQuestionType(rawText, parsed.correct_answer);
-    if (parsed.question_type === 'judge' || detectedType === 'judge') {
-      parsed.question_type = 'judge';
-      // 判定为判断题，自动将选项列表填充为：A 正确 B 错误
-      parsed.options = ["A. 正确", "B. 错误"];
-      if (parsed.correct_answer === "对" || parsed.correct_answer === "正确" || parsed.correct_answer === "√") parsed.correct_answer = "A";
-      if (parsed.correct_answer === "错" || parsed.correct_answer === "错误" || parsed.correct_answer === "×") parsed.correct_answer = "B";
-      if (parsed.user_answer === "对" || parsed.user_answer === "正确" || parsed.user_answer === "√") parsed.user_answer = "A";
-      if (parsed.user_answer === "错" || parsed.user_answer === "错误" || parsed.user_answer === "×") parsed.user_answer = "B";
-    } else {
-      parsed.question_type = parsed.question_type || detectedType;
-    }
-
-    // 5. 原文深度解析保真引擎：若粘贴文本自带解析，100%保留原文全文，严禁任何删减或模型总结
-    const rawExpMatch = rawText.match(/(?:(?:【(?:解析|答案解析|深度解析|试题解析)】)|(?:(?:深度解析|答案解析|试题解析|解析)[：:\s]))([\s\S]+)$/i);
-    if (rawExpMatch && rawExpMatch[1] && rawExpMatch[1].trim().length > 6) {
-      const rawExpClean = rawExpMatch[1].trim();
-      // 若模型未提取、或模型提取字数明显小于原文解析（被模型擅自删减总结），直接强制使用原文解析全文
-      if (!parsed.correct_analysis || parsed.correct_analysis.length < rawExpClean.length * 0.9) {
-        parsed.correct_analysis = rawExpClean;
+      // 如果处于在线纯静态页（无后端），尝试前端直连 Ollama (比如 Cloudflare Tunnel 穿透的 HTTPS URL)
+      if (!parsed && settings.ollama_url) {
+        try {
+          parsed = await callDirectOllamaParseMistake(normalizedRawText, settings);
+        } catch (e) {
+          fallbackReason = e && e.name === 'AbortError' ? 'Ollama超时' : (e.message || 'Ollama连接失败');
+          console.warn("前端直接调用 Ollama 地址失败:", e);
+        }
       }
     }
-    // 6. 行测选词填空下划线后置校验与兜底还原
-    const blankCheck = ensureFillBlankUnderlines(parsed, normalizedRawText);
-    const blankHintEl = document.getElementById('parsed-blank-hint');
-    if (blankHintEl) {
-      if (blankCheck.expected > 0 && blankCheck.actual < blankCheck.expected) {
-        blankHintEl.textContent = `⚠️ 疑似选词填空（应有 ${blankCheck.expected} 空，当前 ${blankCheck.actual} 空），可用右侧按钮补全`;
-      } else if (blankCheck.expected > 0 && blankCheck.actual >= blankCheck.expected) {
-        blankHintEl.textContent = `✅ 已识别 ${blankCheck.actual} 处填空下划线`;
+
+    // 3. 兜底内置极速规则引擎
+    if (!parsed) {
+      parsed = localRuleBasedParseMistake(normalizedRawText);
+      if (fallbackReason) {
+        parsed.engine_label = `⚠️ ${fallbackReason}，已自动回退本地规则引擎`;
+      }
+    }
+
+    // 4. 执行高精度板块双重校正引擎与题型自动识别
+    if (parsed) {
+      parsed.category = refineParsedCategory(parsed.category, rawText);
+      const detectedType = detectMistakeQuestionType(rawText, parsed.correct_answer);
+      if (parsed.question_type === 'judge' || detectedType === 'judge') {
+        parsed.question_type = 'judge';
+        parsed.options = ["A. 正确", "B. 错误"];
+        if (parsed.correct_answer === "对" || parsed.correct_answer === "正确" || parsed.correct_answer === "√") parsed.correct_answer = "A";
+        if (parsed.correct_answer === "错" || parsed.correct_answer === "错误" || parsed.correct_answer === "×") parsed.correct_answer = "B";
+        if (parsed.user_answer === "对" || parsed.user_answer === "正确" || parsed.user_answer === "√") parsed.user_answer = "A";
+        if (parsed.user_answer === "错" || parsed.user_answer === "错误" || parsed.user_answer === "×") parsed.user_answer = "B";
       } else {
-        blankHintEl.textContent = '';
+        parsed.question_type = parsed.question_type || detectedType;
+      }
+
+      // 5. 原文深度解析保真引擎：若粘贴文本自带解析，100%保留原文全文
+      const rawExpMatch = rawText.match(/(?:(?:【(?:解析|答案解析|深度解析|试题解析)】)|(?:(?:深度解析|答案解析|试题解析|解析)[：:\s]))([\s\S]+)$/i);
+      if (rawExpMatch && rawExpMatch[1] && rawExpMatch[1].trim().length > 6) {
+        const rawExpClean = rawExpMatch[1].trim();
+        if (!parsed.correct_analysis || parsed.correct_analysis.length < rawExpClean.length * 0.9) {
+          parsed.correct_analysis = rawExpClean;
+        }
+      }
+
+      // 6. 行测选词填空下划线后置校验与兜底还原
+      const blankCheck = ensureFillBlankUnderlines(parsed, normalizedRawText);
+      const blankHintEl = document.getElementById('parsed-blank-hint');
+      if (blankHintEl) {
+        if (blankCheck.expected > 0 && blankCheck.actual < blankCheck.expected) {
+          blankHintEl.textContent = `⚠️ 疑似选词填空（应有 ${blankCheck.expected} 空，当前 ${blankCheck.actual} 空），可用右侧按钮补全`;
+        } else if (blankCheck.expected > 0 && blankCheck.actual >= blankCheck.expected) {
+          blankHintEl.textContent = `✅ 已识别 ${blankCheck.actual} 处填空下划线`;
+        } else {
+          blankHintEl.textContent = '';
+        }
       }
     }
+
+    appState.parsedMistakeData = parsed;
+    document.getElementById('parsed-cat-select').value = parsed.category || "非法律公基";
+    document.getElementById('parsed-type-select').value = parsed.question_type || "single";
+    document.getElementById('parsed-q-input').value = parsed.question || "";
+    document.getElementById('parsed-opts-input').value = (parsed.options || []).join('\n');
+    document.getElementById('parsed-ans-input').value = parsed.correct_answer || "A";
+    document.getElementById('parsed-my-input').value = parsed.user_answer || "";
+    document.getElementById('parsed-kp-input').value = parsed.key_point || "";
+    document.getElementById('parsed-exp-input').value = parsed.correct_analysis || "";
+
+    const pill = document.getElementById('parsed-engine-source-pill');
+    if (pill) {
+      pill.textContent = parsed.engine_label || (appState.ollamaRunning ? '🟢 本地千问 2.5-3B 大模型' : '🔵 本地规则引擎');
+    }
+
+    document.getElementById('ai-parsed-preview').classList.remove('hidden');
+    document.getElementById('btn-save-parsed-mistake').disabled = false;
+  } catch (err) {
+    console.error("错题解析发生未预期异常:", err);
+    alert("解析过程发生异常：" + (err.message || err));
+  } finally {
+    btn.textContent = '🚀 AI 智能提取并结构化';
+    btn.disabled = false;
   }
-
-  btn.textContent = '🚀 AI 智能提取并结构化';
-  btn.disabled = false;
-
-  appState.parsedMistakeData = parsed;
-  document.getElementById('parsed-cat-select').value = parsed.category || "非法律公基";
-  document.getElementById('parsed-type-select').value = parsed.question_type || "single";
-  document.getElementById('parsed-q-input').value = parsed.question || "";
-  document.getElementById('parsed-opts-input').value = (parsed.options || []).join('\n');
-  document.getElementById('parsed-ans-input').value = parsed.correct_answer || "A";
-  document.getElementById('parsed-my-input').value = parsed.user_answer || "";
-  document.getElementById('parsed-kp-input').value = parsed.key_point || "";
-  document.getElementById('parsed-exp-input').value = parsed.correct_analysis || "";
-
-  const pill = document.getElementById('parsed-engine-source-pill');
-  if (pill) {
-    pill.textContent = parsed.engine_label || (appState.ollamaRunning ? '🟢 本地千问 2.5-3B 大模型' : '🔵 本地规则引擎');
-  }
-
-  document.getElementById('ai-parsed-preview').classList.remove('hidden');
-  document.getElementById('btn-save-parsed-mistake').disabled = false;
 }
 
 // 前端高精度板块双重校正算法
@@ -4056,30 +4093,36 @@ async function callCloudLlmParseMistake(rawText, settings) {
 【原始题目文本】:
 ${rawText}`;
 
-  const res = await fetch(settings.api_url || 'https://api.deepseek.com/v1/chat/completions', {
+  const apiModel = (settings.api_model || 'deepseek-chat').trim();
+  const reqBody = {
+    model: apiModel,
+    messages: [
+      { role: 'system', content: 'You are a helpful assistant that outputs only valid JSON.' },
+      { role: 'user', content: prompt }
+    ],
+    temperature: 0.1
+  };
+  // 针对硅基流动/Qwen3 思考型模型默认开启慢速思考链的问题，主动关闭思考模式以防超时卡死
+  if (/qwen3/i.test(apiModel)) {
+    reqBody.enable_thinking = false;
+  }
+
+  const res = await fetchWithTimeout(settings.api_url || 'https://api.deepseek.com/v1/chat/completions', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'Authorization': `Bearer ${settings.api_key}`
     },
-    body: JSON.stringify({
-      model: settings.api_model || 'deepseek-chat',
-      messages: [
-        { role: 'system', content: 'You are a helpful assistant that outputs only valid JSON.' },
-        { role: 'user', content: prompt }
-      ],
-      temperature: 0.1
-    })
-  });
+    body: JSON.stringify(reqBody)
+  }, 25000);
 
   if (!res.ok) throw new Error(`API HTTP Error: ${res.status}`);
   const data = await res.json();
   const rawContent = data.choices[0].message.content.trim();
-  const cleanJsonStr = rawContent.replace(/```json/g, '').replace(/```/g, '').trim();
-  const parsedObj = JSON.parse(cleanJsonStr);
+  const parsedObj = extractJsonFromLlmText(rawContent);
   parsedObj.category = refineParsedCategory(parsedObj.category, rawText);
   parsedObj.question_type = parsedObj.question_type || detectMistakeQuestionType(rawText, parsedObj.correct_answer);
-  parsedObj.engine_label = `☁️ 云端大模型 (${settings.api_model || 'DeepSeek'}) 实时解析`;
+  parsedObj.engine_label = `☁️ 云端大模型 (${apiModel}) 实时解析`;
   return parsedObj;
 }
 
@@ -4121,7 +4164,7 @@ ${rawText}`;
   const targetUrl = (settings.ollama_url || 'http://localhost:11434/api/generate').trim();
   const modelName = (settings.ollama_model || 'qwen2.5:3b').trim();
 
-  const res = await fetch(targetUrl, {
+  const res = await fetchWithTimeout(targetUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -4130,13 +4173,12 @@ ${rawText}`;
       stream: false,
       format: 'json'
     })
-  });
+  }, 15000);
 
   if (!res.ok) throw new Error(`Ollama HTTP Error: ${res.status}`);
   const data = await res.json();
   const rawResponse = (data.response || '').trim();
-  const cleanStr = rawResponse.replace(/```json/g, '').replace(/```/g, '').trim();
-  const parsedObj = JSON.parse(cleanStr);
+  const parsedObj = extractJsonFromLlmText(rawResponse);
   parsedObj.category = refineParsedCategory(parsedObj.category, rawText);
   parsedObj.question_type = parsedObj.question_type || detectMistakeQuestionType(rawText, parsedObj.correct_answer);
   parsedObj.engine_label = `🟢 本地千问大模型 (${modelName}) 穿透实时推理`;
